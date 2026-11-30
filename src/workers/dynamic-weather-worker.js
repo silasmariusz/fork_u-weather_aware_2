@@ -34,6 +34,12 @@ self.addEventListener('message', (event) => {
     case 'STOP':
       core?.stop();
       break;
+    case 'PAUSE':
+      core?.pauseLoop();
+      break;
+    case 'RESUME':
+      core?.resumeLoop();
+      break;
     case 'DISPOSE':
       if (core) {
         core.destroy();

@@ -63,7 +63,8 @@ Features
   - reduce particle counts,
   - lighten `snowy2` on phones,
   - simpler smog drawing,
-  - optional **30 FPS cap**.
+  - optional **30 FPS cap**: with *Limit animation to ~30 FPS on mobile* on, touch screens draw rain, snow, storm and window droplets at 30 FPS and stars, clouds, fog and sun at 20 FPS (desktop up to 60). Motion follows elapsed time, so the speed stays the same.
+  - The overlay stops drawing while the page is hidden (screen off, app in the background, another tab) and resumes where it was. WebGL asks for the low‑power GPU. Details: [docs/BATTERY.md](docs/BATTERY.md).
 
 - **Theme‑aware rendering**
   - `getThemeMode()` detects **light / dark** from the active HA theme.

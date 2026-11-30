@@ -102,6 +102,7 @@ export class WeatherEffectsCore {
     this.scene = new THREE.Scene();
     this.animationFrame = null;
     this.lastTimestamp = 0;
+    this.paused = false;
     this.currentEffect = 'none';
     this.activeEffect = null;
     this.opacity = 100;
@@ -136,7 +137,7 @@ export class WeatherEffectsCore {
       canvas: this.canvas,
       alpha: true,
       antialias: !this.isMobile,
-      powerPreference: 'high-performance',
+      powerPreference: 'low-power',
       stencil: false,
       depth: false,
       preserveDrawingBuffer: false,
@@ -334,8 +335,19 @@ export class WeatherEffectsCore {
     this.scene.clear();
   }
 
+  /** Pause drawing (page hidden, overlay not on screen); effects stay built */
+  pauseLoop() {
+    this.paused = true;
+    this.stopLoop();
+  }
+
+  resumeLoop() {
+    this.paused = false;
+    if (this.currentEffect !== 'none' && this.activeEffect) this.startLoop();
+  }
+
   startLoop() {
-    if (this.animationFrame != null) return;
+    if (this.paused || this.animationFrame != null) return;
     this.lastTimestamp = 0;
     this.animationFrame = requestFrame(this.renderLoop);
   }
@@ -356,6 +368,12 @@ export class WeatherEffectsCore {
   }
 
   renderFrame(timestamp) {
+    // Frame cap (effectExtras.maxFps): skip frames until enough time passed; delta below keeps the motion speed
+    const fpsCap = this.effectExtras?.maxFps || 0;
+    if (fpsCap > 0 && this.lastTimestamp !== 0 && timestamp - this.lastTimestamp < 1000 / fpsCap - 3) {
+      this.animationFrame = requestFrame(this.renderLoop);
+      return;
+    }
     if (this.lastTimestamp === 0) this.lastTimestamp = timestamp;
     const delta = Math.min((timestamp - this.lastTimestamp) / 1000, 0.05);
     this.lastTimestamp = timestamp;

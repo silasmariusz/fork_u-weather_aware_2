@@ -223,6 +223,23 @@ export class WeatherEffectsEngine {
     }
   }
 
+  /** Pause drawing without dropping the effect (page hidden, overlay off screen) */
+  pause() {
+    if (this.shouldUseWorkerOrQueue()) {
+      this.postWorkerMessage({ type: 'PAUSE' });
+    } else if (this.fallbackCore) {
+      this.fallbackCore.pauseLoop();
+    }
+  }
+
+  resume() {
+    if (this.shouldUseWorkerOrQueue()) {
+      this.postWorkerMessage({ type: 'RESUME' });
+    } else if (this.fallbackCore) {
+      this.fallbackCore.resumeLoop();
+    }
+  }
+
   setOpacity(opacity) {
     this.opacity = Math.max(0, Math.min(100, opacity));
     if (this.shouldUseWorkerOrQueue()) {
