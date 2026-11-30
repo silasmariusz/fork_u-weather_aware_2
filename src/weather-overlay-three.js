@@ -557,7 +557,41 @@ function applySpatialStyle() {
   container.style.setProperty('--weather-overlay-z', String(getSpatialZIndex()));
 }
 
+let overlayPaused = false;
+
+/** Page hidden (screen off, app in background, other tab) or overlay not in the page */
+function isOverlayHidden() {
+  return document.visibilityState === 'hidden' || !!(container && !container.isConnected);
+}
+
+function setOverlayPaused(paused) {
+  if (paused === overlayPaused) return;
+  overlayPaused = paused;
+  if (!engine) return;
+  if (paused) {
+    engine.pause();
+  } else {
+    engine.resume();
+    lastUpdateTime = 0;
+  }
+}
+
+/**
+ * Frame cap per effect: on touch screens 30 fps for fast effects (rain, snow, storm, droplets)
+ * and 20 fps for slow ones (stars, clouds, fog, sun); 60 fps elsewhere. Motion uses elapsed time,
+ * so the speed stays the same.
+ */
+function getMaxFps(effect, cfg, windowDroplets, lightningOverlay) {
+  const slow = ['stars', 'clouds', 'fog_light', 'fog_dense', 'sun_beams'].includes(effect) && !windowDroplets && !lightningOverlay;
+  return isMobileDevice() && cfg.mobile_30fps !== false ? (slow ? 20 : 30) : 60;
+}
+
 function updateWeather() {
+  if (isOverlayHidden()) {
+    setOverlayPaused(true);
+    return;
+  }
+  setOverlayPaused(false);
   const now = Date.now();
   if (now - lastUpdateTime < 1000) return;
 
@@ -681,6 +715,7 @@ function updateWeather() {
       auroraOverlay,
       auroraVisibilityScore,
       auroraVariant: (window.ForkUWeatherAwareConfig || {}).aurora_variant || 'bands',
+      maxFps: getMaxFps(effect, cfg, windowDroplets, lightningOverlay),
     });
   }
 }
@@ -731,6 +766,7 @@ function init() {
   setInterval(updateWeather, 1000);
   window.addEventListener('resize', handleResize);
   window.addEventListener('fork-u-weather-force-update', () => { lastUpdateTime = 0; updateWeather(); });
+  document.addEventListener('visibilitychange', () => { lastUpdateTime = 0; updateWeather(); });
 
   setInterval(() => {
     if (window.location.pathname !== lastPath) {
