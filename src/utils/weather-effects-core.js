@@ -2,6 +2,7 @@
  * Weather Effects Core - Three.js renderer
  */
 import * as THREE from 'three';
+import { FrameClock } from './frame-clock.js';
 
 export const WEATHER_EFFECTS_VIEW_HEIGHT = 100;
 
@@ -118,6 +119,10 @@ export class WeatherEffectsCore {
     this.maskCamera = null;
     this.maskQuad = null;
     this.renderLoop = (ts) => this.renderFrame(ts);
+    this.frameClock = new FrameClock();
+    this.softLayers = new Set(); // fog, clouds, smog, aurora: shaded at a quarter of the width and height, see createSoftLayer
+    this.drawnSig = null; // what the canvas shows now (see frameSignature)
+    this.sigBuf = [];
   }
 
   computeViewWidth(viewHeight) {
@@ -198,7 +203,7 @@ export class WeatherEffectsCore {
   updateSmogOverlay() {
     const active = Boolean(this.effectExtras.smogActive);
     if (active && !this.smogOverlay) {
-      this.smogOverlay = createSmogOverlay(this);
+      this.smogOverlay = createSoftLayer(this, createSmogOverlay(this));
       this.scene.add(this.smogOverlay.group);
     } else if (!active && this.smogOverlay) {
       this.disposeSmogOverlay();
@@ -307,6 +312,7 @@ export class WeatherEffectsCore {
     this.camera = this.createCamera();
     this.renderer.setPixelRatio(Math.min(this.devicePixelRatio || 1, this.isMobile ? 1 : 1.5));
     this.renderer.setSize(this.viewportWidth, this.viewportHeight, false);
+    this.drawnSig = null;
     if (this.activeEffect?.onResize) {
       this.activeEffect.onResize(this.viewWidth, this.viewHeight, this.isMobile, this.viewportWidth, this.viewportHeight);
       this.activeEffect.setSnowSurfaces?.(this.snowSurfaces);
@@ -343,6 +349,7 @@ export class WeatherEffectsCore {
 
   resumeLoop() {
     this.paused = false;
+    this.drawnSig = null;
     if (this.currentEffect !== 'none' && this.activeEffect) this.startLoop();
   }
 
@@ -365,15 +372,15 @@ export class WeatherEffectsCore {
     this.renderer.setRenderTarget(null);
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.clear(true, true, true);
+    this.drawnSig = null;
   }
 
   renderFrame(timestamp) {
-    // Frame cap (effectExtras.maxFps): skip frames until enough time passed; delta below keeps the motion speed
+    this.animationFrame = requestFrame(this.renderLoop);
+    // Frame cap (effectExtras.maxFps) on a wall-clock grid shared with the house card (FrameClock),
+    // so both draw on the same display refresh; delta below keeps the motion speed
     const fpsCap = this.effectExtras?.maxFps || 0;
-    if (fpsCap > 0 && this.lastTimestamp !== 0 && timestamp - this.lastTimestamp < 1000 / fpsCap - 3) {
-      this.animationFrame = requestFrame(this.renderLoop);
-      return;
-    }
+    if (fpsCap > 0 && !this.frameClock.due(timestamp, fpsCap)) return;
     if (this.lastTimestamp === 0) this.lastTimestamp = timestamp;
     const delta = Math.min((timestamp - this.lastTimestamp) / 1000, 0.05);
     this.lastTimestamp = timestamp;
@@ -383,7 +390,13 @@ export class WeatherEffectsCore {
     this.lightningOverlay?.update(delta, timestamp / 1000, this.effectExtras);
     this.auroraOverlay?.update(delta);
 
+    // Draw only what can be seen, and only when the picture differs from the one on screen.
+    // A frame without GL calls leaves the last drawn frame on the canvas.
+    this.hideTransparentObjects();
     const useGradientMask = this.effectExtras.spatialMode === 'gradient-mask';
+    if (!this.pictureChanged(useGradientMask)) return;
+    for (const layer of this.softLayers) layer.prepare();
+
     if (useGradientMask) {
       this.ensureGradientMaskPass();
       this.renderer.setRenderTarget(this.renderTarget);
@@ -394,7 +407,78 @@ export class WeatherEffectsCore {
       this.maskQuad.material.uniforms.tDiffuse.value = this.renderTarget.texture;
       this.renderer.render(this.maskScene, this.maskCamera);
     }
-    this.animationFrame = requestFrame(this.renderLoop);
+  }
+
+  /**
+   * Objects whose colour is multiplied by an alpha of 0 add nothing (additive and normal blending alike),
+   * but three.js would still run their shaders over every covered pixel: a full-screen lightning bolt and
+   * flash between strikes, a sun or smog layer set to 0 %. They are skipped while their alpha is 0.
+   */
+  hideTransparentObjects() {
+    for (const layer of this.softLayers) layer.cull();
+    this.scene.traverse((o) => {
+      if (o.userData.softLayerProxy) return; // set by its layer's cull()
+      if (!o.material || o.material.isMaterial !== true) return;
+      const m = o.material;
+      const u = m.uniforms;
+      let alpha = m.opacity;
+      if (u) {
+        if (u.uOpacity && typeof u.uOpacity.value === 'number') alpha = Math.min(alpha, u.uOpacity.value);
+        if (u.uFlash && typeof u.uFlash.value === 'number') alpha = Math.min(alpha, u.uFlash.value);
+      }
+      o.visible = alpha > 0;
+    });
+  }
+
+  /**
+   * Everything the next draw depends on, as a flat list of numbers: which objects are drawn, their
+   * transform, material opacity, shader uniforms, and the versions of the buffers and textures they
+   * read. Equal lists give an equal picture, so the frame can be skipped (a still sun, a moon,
+   * the time between lightning strikes when nothing else moves).
+   */
+  frameSignature(useGradientMask) {
+    const out = this.sigBuf;
+    out.length = 0;
+    out.push(useGradientMask ? 1 : 0, this.scene.children.length);
+    const pushVal = (v) => {
+      if (typeof v === 'number') out.push(v);
+      else if (typeof v === 'boolean') out.push(v ? 1 : 0);
+      else if (v && v.isTexture) out.push(v.id, v.version);
+      else if (v && v.isColor) out.push(v.r, v.g, v.b);
+      else if (v && (v.isVector2 || v.isVector3 || v.isVector4)) out.push(v.x, v.y, v.z ?? 0, v.w ?? 0);
+      else out.push(-1);
+    };
+    const visit = (o) => {
+      out.push(o.id, o.visible ? 1 : 0);
+      if (!o.visible || !o.material) return;
+      const p = o.position, sc = o.scale, r = o.rotation;
+      out.push(o.renderOrder, p.x, p.y, p.z, sc.x, sc.y, sc.z, r.x, r.y, r.z);
+      const m = o.material;
+      out.push(m.id, m.version, m.opacity);
+      pushVal(m.color);
+      if (m.map) pushVal(m.map);
+      if (m.uniforms) for (const k in m.uniforms) pushVal(m.uniforms[k].value);
+      const g = o.geometry;
+      if (g) {
+        out.push(g.id, g.instanceCount ?? -1);
+        for (const k in g.attributes) out.push(g.attributes[k].version);
+      }
+    };
+    this.scene.traverse(visit);
+    for (const layer of this.softLayers) layer.scene.traverse(visit);
+    return out;
+  }
+
+  pictureChanged(useGradientMask) {
+    const sig = this.frameSignature(useGradientMask);
+    const prev = this.drawnSig;
+    if (prev && prev.length === sig.length) {
+      let same = true;
+      for (let i = 0; i < sig.length; i++) if (sig[i] !== prev[i]) { same = false; break; }
+      if (same) return false;
+    }
+    this.drawnSig = sig.slice();
+    return true;
   }
 
   ensureGradientMaskPass() {
@@ -501,14 +585,161 @@ export class WeatherEffectsCore {
     if (effect === 'sun_beams') return createSunBeamEffect(ctx);
     if (effect === 'stars') return createStarsEffect(ctx);
     if (effect === 'matrix') return createMatrixEffect(ctx);
-    if (effect === 'clouds') return createCloudEffect(ctx);
+    if (effect === 'clouds') return createSoftLayer(this, createCloudEffect(ctx));
     if (effect === 'hail') return createHailEffect(ctx);
     if (effect.startsWith('rain')) return createRainEffect(ctx);
     if (effect === 'snow_layered') return createSnowy2Effect(ctx);
     if (effect.startsWith('snow')) return createSnowEffect(ctx);
-    if (effect.startsWith('fog')) return createFogEffect(ctx);
+    if (effect.startsWith('fog')) return createSoftLayer(this, createFogEffect(ctx));
     return null;
   }
+}
+
+const softCompositeShader = {
+  vertexShader: 'void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `
+    uniform sampler2D tLayer;
+    uniform vec2 uInvSize;
+    void main() { gl_FragColor = texture2D(tLayer, gl_FragCoord.xy * uInvSize); }
+  `,
+};
+
+/**
+ * Fog, clouds, smog and the northern-gradients aurora are smooth noise fields computed per pixel with
+ * several noise octaves. Their meshes are drawn into a render target of a quarter of the canvas width
+ * and height; a proxy mesh with the same shape, place and draw order puts that picture on the canvas
+ * with bilinear filtering. The noise is computed for 1/16 of the pixels and stays current every frame;
+ * compared with drawing the meshes directly, pixels differ by at most 1 of 255 levels (fog 3).
+ * Normal blending into a transparent target gives premultiplied colour, so the proxy blends with
+ * (ONE, ONE_MINUS_SRC_ALPHA) and the result matches drawing the meshes directly; additive layers
+ * (the aurora) are added with (ONE, ONE).
+ */
+function createSoftLayer(core, effect, scale = 0.25) {
+  const scene = new THREE.Scene();
+  const meshes = effect.group.children.slice();
+  for (const m of meshes) scene.add(m); // moves them out of the effect's group
+  const target = new THREE.WebGLRenderTarget(1, 1, {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    depthBuffer: false,
+    stencilBuffer: false,
+  });
+  const full = new THREE.Vector2();
+  // Additive meshes leave (colour * a, a * a) in the target; adding the target gives the same sum
+  const additive = meshes.every((m) => m.material.blending === THREE.AdditiveBlending);
+  const uniforms = { tLayer: { value: target.texture }, uInvSize: { value: new THREE.Vector2(1, 1) } };
+  const proxyMat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: softCompositeShader.vertexShader,
+    fragmentShader: softCompositeShader.fragmentShader,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: additive ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.OneFactor,
+    blendDstAlpha: additive ? THREE.OneFactor : THREE.OneMinusSrcAlphaFactor,
+  });
+  // Meshes with the same geometry, place and draw order (the two fog layers) need one proxy
+  const proxies = [];
+  for (const m of meshes) {
+    const twin = proxies.find((p) => p.userData.src.some((o) => o.geometry === m.geometry || (
+      o.renderOrder === m.renderOrder && o.position.equals(m.position) &&
+      o.geometry.parameters?.width === m.geometry.parameters?.width && o.geometry.parameters?.height === m.geometry.parameters?.height)));
+    if (twin) { twin.userData.src.push(m); continue; }
+    const proxy = new THREE.Mesh(m.geometry, proxyMat);
+    proxy.userData.softLayerProxy = true;
+    proxy.userData.src = [m];
+    proxy.frustumCulled = false;
+    proxies.push(proxy);
+    effect.group.add(proxy);
+  }
+  const sync = () => {
+    for (const p of proxies) {
+      const m = p.userData.src[0];
+      p.geometry = m.geometry; // onResize swaps geometries
+      p.position.copy(m.position);
+      p.renderOrder = m.renderOrder;
+    }
+  };
+  const layer = {
+    scene,
+    cull() {
+      sync();
+      for (const p of proxies) {
+        let any = false;
+        for (const m of p.userData.src) {
+          const u = m.material.uniforms;
+          const alpha = Math.min(m.material.opacity, u?.uOpacity && typeof u.uOpacity.value === 'number' ? u.uOpacity.value : 1);
+          m.visible = alpha > 0;
+          any = any || m.visible;
+        }
+        p.visible = any;
+      }
+    },
+    prepare() {
+      if (!proxies.some((p) => p.visible)) return;
+      const r = core.renderer;
+      r.getDrawingBufferSize(full);
+      const w = Math.max(1, Math.ceil(full.x * scale));
+      const h = Math.max(1, Math.ceil(full.y * scale));
+      if (target.width !== w || target.height !== h) target.setSize(w, h);
+      uniforms.uInvSize.value.set(1 / full.x, 1 / full.y);
+      const prevTarget = r.getRenderTarget();
+      const prevAlpha = r.getClearAlpha();
+      r.setRenderTarget(target);
+      r.setClearAlpha(0);
+      r.clear(true, false, false);
+      r.render(scene, core.camera);
+      r.setClearAlpha(prevAlpha);
+      r.setRenderTarget(prevTarget);
+    },
+  };
+  core.softLayers.add(layer);
+  const dispose = effect.dispose;
+  return Object.assign(effect, {
+    dispose() {
+      core.softLayers.delete(layer);
+      for (const p of proxies) effect.group.remove(p);
+      proxyMat.dispose();
+      target.dispose();
+      dispose.call(effect);
+    },
+  });
+}
+
+/**
+ * One plain buffer with a copy of the base shape per particle, the per-particle values repeated on each
+ * of its vertices. The vertex shader reads the same attribute names as with instancing and computes
+ * the same positions; the draw needs no per-instance attribute fetch, which is slow on some renderers.
+ */
+function mergeInstances(geo, baseGeo, count, perInstance) {
+  const pos = baseGeo.attributes.position;
+  const uv = baseGeo.attributes.uv;
+  const idx = baseGeo.index;
+  const nv = pos.count;
+  const P = new Float32Array(count * nv * 3);
+  const U = new Float32Array(count * nv * 2);
+  const I = new (count * nv > 65535 ? Uint32Array : Uint16Array)(count * idx.count);
+  for (let i = 0; i < count; i++) {
+    P.set(pos.array, i * nv * 3);
+    U.set(uv.array, i * nv * 2);
+    for (let k = 0; k < idx.count; k++) I[i * idx.count + k] = idx.array[k] + i * nv;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(P, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(U, 2));
+  geo.setIndex(new THREE.BufferAttribute(I, 1));
+  for (const name in perInstance) {
+    const [src, size] = perInstance[name];
+    const out = new Float32Array(count * nv * size);
+    for (let i = 0; i < count; i++) for (let v = 0; v < nv; v++) for (let c = 0; c < size; c++) out[(i * nv + v) * size + c] = src[i * size + c];
+    geo.setAttribute(name, new THREE.BufferAttribute(out, size));
+  }
+  return geo;
 }
 
 function getRainPreset(effect, isMobile) {
@@ -527,11 +758,7 @@ function createRainEffect(ctx) {
   const preset = getRainPreset(ctx.effect, ctx.isMobile);
   const dropCount = preset.count;
   const baseGeo = new THREE.PlaneGeometry(0.06, 1);
-  const rainGeo = new THREE.InstancedBufferGeometry();
-  rainGeo.index = baseGeo.index;
-  rainGeo.attributes.position = baseGeo.attributes.position;
-  rainGeo.attributes.uv = baseGeo.attributes.uv;
-  rainGeo.instanceCount = dropCount;
+  const rainGeo = new THREE.BufferGeometry(); // made here, before the drops take their random numbers
 
   const offsets = new Float32Array(dropCount * 3);
   const speeds = new Float32Array(dropCount);
@@ -550,11 +777,14 @@ function createRainEffect(ctx) {
     phases[i] = Math.random();
   }
 
-  rainGeo.setAttribute('instanceOffset', new THREE.InstancedBufferAttribute(offsets, 3));
-  rainGeo.setAttribute('instanceSpeed', new THREE.InstancedBufferAttribute(speeds, 1));
-  rainGeo.setAttribute('instanceLength', new THREE.InstancedBufferAttribute(lengths, 1));
-  rainGeo.setAttribute('instanceSway', new THREE.InstancedBufferAttribute(sway, 1));
-  rainGeo.setAttribute('instancePhase', new THREE.InstancedBufferAttribute(phases, 1));
+  mergeInstances(rainGeo, baseGeo, dropCount, {
+    instanceOffset: [offsets, 3],
+    instanceSpeed: [speeds, 1],
+    instanceLength: [lengths, 1],
+    instanceSway: [sway, 1],
+    instancePhase: [phases, 1],
+  });
+  baseGeo.dispose();
 
   const windMin = ctx.rainWindMinKmh ?? 3;
   const swayFactor = ctx.windSwayFactor ?? 0.7;
@@ -935,6 +1165,17 @@ function createMatrixEffect(ctx) {
   };
 }
 
+const NIGHT_GLOW_FROM_V = 0.28;
+const NIGHT_GLOW_CENTER_Y = (NIGHT_GLOW_FROM_V + 1) / 2 - 0.5;
+
+/** Night glow plane from vUv.y = 0.28 to the top, with the UVs the full-screen plane had there */
+function createNightGlowGeometry(w, h) {
+  const geo = new THREE.PlaneGeometry(w, h * (1 - NIGHT_GLOW_FROM_V));
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setY(i, NIGHT_GLOW_FROM_V + uv.getY(i) * (1 - NIGHT_GLOW_FROM_V));
+  return geo;
+}
+
 function getStarsCount(isMobile) {
   return isMobile ? Math.floor(400 * 0.6) : Math.floor(400);
 }
@@ -948,7 +1189,8 @@ function createStarsEffect(ctx) {
   const moonPos = ctx.moonPosition;
 
   // Subtle violet top gradient for clean clear-night sky.
-  const nightGlowGeo = new THREE.PlaneGeometry(ctx.viewWidth, ctx.viewHeight);
+  // Its alpha is 0 below vUv.y = 0.28, so the plane covers only the part above (same UVs, fewer pixels).
+  const nightGlowGeo = createNightGlowGeometry(ctx.viewWidth, ctx.viewHeight);
   const nightGlowMat = new THREE.ShaderMaterial({
     uniforms: {
       uOpacity: { value: 0.16 * (ctx.opacity / 100) },
@@ -970,7 +1212,7 @@ function createStarsEffect(ctx) {
     blending: THREE.NormalBlending,
   });
   const nightGlowMesh = new THREE.Mesh(nightGlowGeo, nightGlowMat);
-  nightGlowMesh.position.set(0, 0, -2.2);
+  nightGlowMesh.position.set(0, NIGHT_GLOW_CENTER_Y * ctx.viewHeight, -2.2);
   nightGlowMesh.renderOrder = -1;
   group.add(nightGlowMesh);
 
@@ -1067,7 +1309,8 @@ function createStarsEffect(ctx) {
       ctx.viewWidth = w;
       ctx.viewHeight = h;
       nightGlowMesh.geometry.dispose();
-      nightGlowMesh.geometry = new THREE.PlaneGeometry(w, h);
+      nightGlowMesh.geometry = createNightGlowGeometry(w, h);
+      nightGlowMesh.position.y = NIGHT_GLOW_CENTER_Y * h;
     },
     dispose() {
       geo.dispose();
@@ -1442,7 +1685,7 @@ const AURORA_BANDS = [
 
 function createAuroraOverlay(core, visibilityScore, variant) {
   if (variant === 'northern-gradients') {
-    return createAuroraNorthernGradients(core, visibilityScore);
+    return createSoftLayer(core, createAuroraNorthernGradients(core, visibilityScore));
   }
   const viewW = core.viewWidth;
   const viewH = core.viewHeight;
