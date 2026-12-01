@@ -120,6 +120,7 @@ export class WeatherEffectsCore {
     this.maskQuad = null;
     this.renderLoop = (ts) => this.renderFrame(ts);
     this.frameClock = new FrameClock();
+    this.softTargetSize = new THREE.Vector2();
     this.softLayers = new Set(); // fog, clouds, smog, aurora: shaded at a quarter of the width and height, see createSoftLayer
     this.drawnSig = null; // what the canvas shows now (see frameSignature)
     this.sigBuf = [];
@@ -395,10 +396,17 @@ export class WeatherEffectsCore {
     this.hideTransparentObjects();
     const useGradientMask = this.effectExtras.spatialMode === 'gradient-mask';
     if (!this.pictureChanged(useGradientMask)) return;
-    for (const layer of this.softLayers) layer.prepare();
 
+    // Soft layers are sized after the target the scene is drawn into: the canvas, or the gradient-mask target
     if (useGradientMask) {
       this.ensureGradientMaskPass();
+      this.softTargetSize.set(this.renderTarget.width, this.renderTarget.height);
+    } else {
+      this.renderer.getDrawingBufferSize(this.softTargetSize);
+    }
+    for (const layer of this.softLayers) layer.prepare(this.softTargetSize);
+
+    if (useGradientMask) {
       this.renderer.setRenderTarget(this.renderTarget);
     }
     this.renderer.render(this.scene, this.camera);
@@ -681,10 +689,10 @@ function createSoftLayer(core, effect, scale = 0.25) {
         p.visible = any;
       }
     },
-    prepare() {
+    prepare(size) {
       if (!proxies.some((p) => p.visible)) return;
       const r = core.renderer;
-      r.getDrawingBufferSize(full);
+      full.copy(size);
       const w = Math.max(1, Math.ceil(full.x * scale));
       const h = Math.max(1, Math.ceil(full.y * scale));
       if (target.width !== w || target.height !== h) target.setSize(w, h);

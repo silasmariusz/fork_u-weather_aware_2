@@ -12,7 +12,7 @@ The overlay covers the whole screen on every Home Assistant page, so its drawing
 | Touch screen or width < 600 px, `mobile_30fps` on | stars, clouds, fog, sun beams | 20 |
 | Anything else | all | up to 60 |
 
-`WeatherEffectsCore.renderFrame()` asks a `FrameClock` (`src/utils/frame-clock.js`) whether the current display refresh is on the grid for `maxFps`. The grid is laid in wall-clock time (`performance.timeOrigin` plus the rAF time), so every loop that uses the same clock and fps draws on the same refresh. The house card ([fork_u-house_card](https://github.com/silasmariusz/fork_u-house_card)) carries a copy of the algorithm and the same 30/20 rule, so with both on screen the page is redrawn once per frame instead of once for each card. The effects move by the elapsed time (`delta`, at most 50 ms), so a lower frame rate does not slow them down.
+`WeatherEffectsCore.renderFrame()` asks a `FrameClock` (`src/utils/frame-clock.js`) whether the current display refresh is on the grid for `maxFps`. The grid is laid in wall-clock time (`performance.timeOrigin` plus the rAF time), so every loop that uses the same clock and fps draws on the same refresh. The house card ([fork_u-house_card](https://github.com/silasmariusz/fork_u-house_card)) carries a copy of the algorithm and the same 30/20 rule, so both draw on the same refreshes instead of separate ones. On the dashboard measured below the page is composited about 60 times a second anyway (its own CSS animations), so no compositor saving was measured there; the grid helps where nothing else on the page moves. The effects move by the elapsed time (`delta`, at most 50 ms), so a lower frame rate does not slow them down.
 
 ## One frame
 
@@ -35,7 +35,7 @@ flowchart TD
 - **Rain in one plain buffer.** Rain drops are a single buffer with four vertices per drop (`mergeInstances()`); the vertex shader and its attribute names are the ones the instanced version used.
 - **Night glow cropped.** The violet glow has alpha 0 below 28 % of the screen height, so its plane starts there with the same UVs.
 
-Checked frame by frame against v3.0.3 (same random numbers and timestamps, 30 frames per effect at 390×844, smog on): lightning alone and sun give the same pixels; rain, snow and storm differ only where the smog band is; layers drawn at a quarter size differ by at most 1 of 255 levels (fog 3), on average under 0.03 levels; the clear night differs by 1 level in up to 125 pixels of the glow.
+Checked frame by frame against v3.0.3 (same random numbers and timestamps, 30 frames per effect at 390×844, smog on): lightning alone and sun give the same pixels, and so does the storm without smog over 6 seconds with flashes; rain, snow and storm differ only where the smog band is; layers drawn at a quarter size differ by at most 1 of 255 levels (fog 3), on average under 0.03 levels; the clear night differs by 1 level in up to 125 pixels of the glow.
 
 ## Pause
 
