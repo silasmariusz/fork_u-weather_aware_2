@@ -65,6 +65,7 @@ Features
   - simpler smog drawing,
   - optional **30 FPS cap**: with *Limit animation to ~30 FPS on mobile* on, touch screens draw rain, snow, storm and window droplets at 30 FPS and stars, clouds, fog and sun at 20 FPS (desktop up to 60). Motion follows elapsed time, so the speed stays the same.
   - The overlay stops drawing while the page is hidden (screen off, app in the background, another tab) and resumes where it was. WebGL asks for the low‑power GPU. Details: [docs/BATTERY.md](docs/BATTERY.md).
+  - Each frame draws only what can be seen and only when the picture changed; fog, clouds, smog and aurora are shaded at a quarter size; the overlay and the house card draw on the same display refresh. Same look, a fraction of the work (v3.0.4).
 
 - **Theme‑aware rendering**
   - `getThemeMode()` detects **light / dark** from the active HA theme.
